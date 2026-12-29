@@ -1,0 +1,120 @@
+name: Build & Release Clef Chrome Extension
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - "apps/browser/**"
+      - ".github/workflows/clef-build-release.yml"
+      - ".clef-upstream.json"
+  workflow_dispatch:
+    inputs:
+      publish_release:
+        description: "Publish/update GitHub Release with built Chrome MV3 zip"
+        required: false
+        default: true
+        type: boolean
+
+concurrency:
+  group: clef-build-release-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+permissions:
+  contents: write
+
+jobs:
+  build-chrome-clef:
+    name: Test & Build Chrome MV3 (Clef)
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Read Node version from .nvmrc
+        id: node-ver
+        run: |
+          RAW_VER=$(cat .nvmrc | tr -d '[:space:]')
+          echo "version=${RAW_VER#v}" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ steps.node-ver.outputs.version }}
+          cache: "npm"
+          cache-dependency-path: "package-lock.json"
+
+      - name: Install dependencies
+        run: |
+          npm ci
+          rm -rf node_modules/@bitwarden/commercial-sdk-internal
+
+      - name: Run Clef unit tests & typecheck
+        run: |
+          npx jest apps/browser/src/autofill/clef/clef-autofill.spec.ts \
+            apps/browser/src/autofill/browser/main-context-menu-handler.spec.ts \
+            apps/browser/src/autofill/browser/context-menu-clicked-handler.spec.ts \
+            --runInBand
+
+      - name: Build production Chrome MV3 extension
+        id: pkg
+        run: |
+          set -euo pipefail
+          EXT_VER=$(jq -r '.version' apps/browser/package.json)
+          SHORT_SHA="${GITHUB_SHA:0:7}"
+
+          pushd apps/browser
+          npm run dist:chrome
+          popd
+
+          OUT_ZIP="bitwarden-clef-chrome-mv3-v${EXT_VER}-${SHORT_SHA}.zip"
+          cp apps/browser/dist/oss-dist-chrome.zip "$OUT_ZIP"
+          sha256sum "$OUT_ZIP" > "${OUT_ZIP}.sha256"
+
+          echo "ext_ver=${EXT_VER}" >> "$GITHUB_OUTPUT"
+          echo "short_sha=${SHORT_SHA}" >> "$GITHUB_OUTPUT"
+          echo "zip_name=${OUT_ZIP}" >> "$GITHUB_OUTPUT"
+
+      - name: Upload Chrome MV3 extension artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.pkg.outputs.zip_name }}
+          path: |
+            ${{ steps.pkg.outputs.zip_name }}
+            ${{ steps.pkg.outputs.zip_name }}.sha256
+          if-no-files-found: error
+
+      - name: Publish GitHub Release
+        if: github.event_name == 'push' || inputs.publish_release == true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          EXT_VER: ${{ steps.pkg.outputs.ext_ver }}
+          SHORT_SHA: ${{ steps.pkg.outputs.short_sha }}
+          ZIP_NAME: ${{ steps.pkg.outputs.zip_name }}
+        run: |
+          set -euo pipefail
+          RELEASE_TAG="clef-v${EXT_VER}-${SHORT_SHA}"
+          UPSTREAM_REF=$(jq -r '.lastSyncedRef // "unknown"' .clef-upstream.json)
+
+          NOTES=$(cat <<EOF
+          ## Bitwarden Chrome Extension + Cloudflare Clef (\`v${EXT_VER}\`)
+
+          - **Commit**: \`${SHORT_SHA}\`
+          - **Upstream Base**: \`${UPSTREAM_REF}\`
+          - **Package**: \`${ZIP_NAME}\` (Chrome Manifest V3)
+
+          Extract \`${ZIP_NAME}\` and load via \`chrome://extensions\` (**Load unpacked** / **パッケージ化されていない拡張機能を読み込む**).
+          EOF
+          )
+
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" "$ZIP_NAME" "${ZIP_NAME}.sha256" --clobber
+          else
+            gh release create "$RELEASE_TAG" "$ZIP_NAME" "${ZIP_NAME}.sha256" \
+              --title "Bitwarden + Clef v${EXT_VER} (${SHORT_SHA})" \
+              --notes "$NOTES"
+          fi

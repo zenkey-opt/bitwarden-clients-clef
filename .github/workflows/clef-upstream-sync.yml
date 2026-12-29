@@ -1,0 +1,302 @@
+name: Clef Upstream Auto-Sync & Release
+
+on:
+  schedule:
+    # Daily check for new upstream bitwarden/clients browser-v* tags (03:15 UTC / 12:15 JST)
+    - cron: "15 3 * * *"
+  workflow_dispatch:
+    inputs:
+      sync_mode:
+        description: "Upstream target to sync onto"
+        required: true
+        default: "latest-browser-tag"
+        type: choice
+        options:
+          - "latest-browser-tag"
+          - "specific-tag"
+          - "upstream-main"
+      target_tag:
+        description: "Specific upstream tag (e.g. browser-v2026.12.0) when sync_mode=specific-tag"
+        required: false
+        type: string
+      force_rebuild:
+        description: "Rebuild and release even if already synced to this ref"
+        required: false
+        default: false
+        type: boolean
+
+concurrency:
+  group: clef-upstream-sync
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+permissions:
+  contents: write
+  issues: write
+
+jobs:
+  sync-and-release:
+    name: Sync upstream & build Chrome MV3 Clef extension
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Check out fork repository
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Read Node version from .nvmrc
+        id: node-ver
+        run: |
+          RAW_VER=$(cat .nvmrc | tr -d '[:space:]')
+          echo "version=${RAW_VER#v}" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ steps.node-ver.outputs.version }}
+          cache: "npm"
+          cache-dependency-path: "package-lock.json"
+
+      - name: Fetch upstream bitwarden/clients and determine target ref
+        id: resolve-target
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SYNC_MODE: ${{ inputs.sync_mode || 'latest-browser-tag' }}
+          INPUT_TAG: ${{ inputs.target_tag || '' }}
+          FORCE_REBUILD: ${{ inputs.force_rebuild || 'false' }}
+        run: |
+          set -euo pipefail
+
+          UPSTREAM_URL=$(jq -r '.upstreamRepo // "https://github.com/bitwarden/clients.git"' .clef-upstream.json)
+          BASE_COMMIT=$(jq -r '.baseCommit' .clef-upstream.json)
+          CURRENT_PKG_VER=$(jq -r '.version' apps/browser/package.json)
+
+          git remote add upstream "$UPSTREAM_URL" 2>/dev/null || git remote set-url upstream "$UPSTREAM_URL"
+          git fetch --no-tags upstream main
+          git fetch upstream "refs/tags/browser-v*:refs/tags/browser-v*"
+
+          if [[ "$SYNC_MODE" == "specific-tag" ]]; then
+            if [[ -z "$INPUT_TAG" ]]; then
+              echo "::error::target_tag is required when sync_mode=specific-tag"
+              exit 1
+            fi
+            TARGET_REF="$INPUT_TAG"
+            TARGET_SHA=$(git rev-list -n 1 "refs/tags/${TARGET_REF}")
+            RELEASE_TAG="clef-${TARGET_REF}"
+          elif [[ "$SYNC_MODE" == "upstream-main" ]]; then
+            TARGET_REF="upstream/main"
+            TARGET_SHA=$(git rev-parse upstream/main)
+            SHORT_SHA="${TARGET_SHA:0:7}"
+            UPSTREAM_VER=$(git show "${TARGET_SHA}:apps/browser/package.json" | jq -r '.version')
+            RELEASE_TAG="clef-main-v${UPSTREAM_VER}-${SHORT_SHA}"
+          else
+            # latest-browser-tag
+            LATEST_TAG=$(git tag -l "browser-v*" --sort=-version:refname | head -n 1)
+            if [[ -z "$LATEST_TAG" ]]; then
+              echo "No browser-v* tags found; skipping."
+              echo "should_sync=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            TAG_VER="${LATEST_TAG#browser-v}"
+            # Avoid accidental downgrade if fork was created from a newer main commit than the latest published tag
+            LOWEST_VER=$(printf '%s\n%s\n' "$CURRENT_PKG_VER" "$TAG_VER" | sort -V | head -n 1)
+            if [[ "$LOWEST_VER" != "$CURRENT_PKG_VER" && "$FORCE_REBUILD" != "true" ]]; then
+              echo "Latest tag ${LATEST_TAG} (${TAG_VER}) is older than current base (${CURRENT_PKG_VER}); waiting for newer browser-v* release."
+              echo "should_sync=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            TARGET_REF="$LATEST_TAG"
+            TARGET_SHA=$(git rev-list -n 1 "refs/tags/${TARGET_REF}")
+            RELEASE_TAG="clef-${TARGET_REF}"
+          fi
+
+          echo "Resolved target: ${TARGET_REF} (${TARGET_SHA}), current baseCommit=${BASE_COMMIT}"
+
+          if [[ "$TARGET_SHA" == "$BASE_COMMIT" && "$FORCE_REBUILD" != "true" ]]; then
+            echo "Already based on ${TARGET_SHA}; nothing to sync."
+            echo "should_sync=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1 && [[ "$FORCE_REBUILD" != "true" ]]; then
+            echo "Release ${RELEASE_TAG} already exists; skipping."
+            echo "should_sync=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          echo "should_sync=true" >> "$GITHUB_OUTPUT"
+          echo "base_commit=$BASE_COMMIT" >> "$GITHUB_OUTPUT"
+          echo "target_ref=$TARGET_REF" >> "$GITHUB_OUTPUT"
+          echo "target_sha=$TARGET_SHA" >> "$GITHUB_OUTPUT"
+          echo "release_tag=$RELEASE_TAG" >> "$GITHUB_OUTPUT"
+
+      - name: Replay Clef commits onto upstream target
+        id: replay
+        if: steps.resolve-target.outputs.should_sync == 'true'
+        continue-on-error: true
+        env:
+          BASE_COMMIT: ${{ steps.resolve-target.outputs.base_commit }}
+          TARGET_REF: ${{ steps.resolve-target.outputs.target_ref }}
+          TARGET_SHA: ${{ steps.resolve-target.outputs.target_sha }}
+        run: |
+          set -euo pipefail
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          # Collect custom commits layered above BASE_COMMIT, excluding pure .clef-upstream.json metadata commits
+          mapfile -t CLEF_COMMITS < <(git rev-list --reverse "${BASE_COMMIT}..HEAD")
+          if [[ ${#CLEF_COMMITS[@]} -eq 0 ]]; then
+            echo "::error::No custom Clef commits found between ${BASE_COMMIT} and HEAD."
+            exit 1
+          fi
+
+          echo "Replaying ${#CLEF_COMMITS[@]} Clef commit(s) onto ${TARGET_REF} (${TARGET_SHA})..."
+          git checkout -B clef-sync-candidate "${TARGET_SHA}"
+
+          for COMMIT_SHA in "${CLEF_COMMITS[@]}"; do
+            CHANGED_NON_META=$(git diff-tree --no-commit-id --name-only -r "$COMMIT_SHA" | grep -v '^\.clef-upstream\.json$' || true)
+            if [[ -z "$CHANGED_NON_META" ]]; then
+              echo "Skipping metadata-only commit ${COMMIT_SHA}"
+              continue
+            fi
+            if ! git cherry-pick "$COMMIT_SHA"; then
+              CONFLICTS=$(git diff --name-only --diff-filter=U | tr '\n' ' ')
+              echo "conflict_files=${CONFLICTS}" >> "$GITHUB_OUTPUT"
+              git cherry-pick --abort || true
+              exit 1
+            fi
+          done
+
+          NEW_VER=$(jq -r '.version' apps/browser/package.json)
+          jq --arg sha "$TARGET_SHA" --arg ver "$NEW_VER" --arg ref "$TARGET_REF" \
+            '.baseCommit = $sha | .baseVersion = $ver | .lastSyncedRef = $ref' \
+            .clef-upstream.json > .clef-upstream.json.tmp
+          mv .clef-upstream.json.tmp .clef-upstream.json
+
+          git add .clef-upstream.json
+          if ! git diff --cached --quiet; then
+            git commit -m "chore(clef): record upstream sync to ${TARGET_REF} (${TARGET_SHA:0:7})"
+          fi
+          echo "ext_version=${NEW_VER}" >> "$GITHUB_OUTPUT"
+
+      - name: Install dependencies, run Clef tests, and build Chrome MV3 zip
+        id: build
+        if: steps.resolve-target.outputs.should_sync == 'true' && steps.replay.outcome == 'success'
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          npm ci
+          rm -rf node_modules/@bitwarden/commercial-sdk-internal
+
+          npx jest apps/browser/src/autofill/clef/clef-autofill.spec.ts --runInBand
+
+          pushd apps/browser
+          npm run dist:chrome
+          popd
+
+          EXT_VER="${{ steps.replay.outputs.ext_version }}"
+          OUT_ZIP="bitwarden-clef-chrome-mv3-v${EXT_VER}.zip"
+          cp apps/browser/dist/oss-dist-chrome.zip "$OUT_ZIP"
+          sha256sum "$OUT_ZIP" > "${OUT_ZIP}.sha256"
+
+          echo "zip_name=${OUT_ZIP}" >> "$GITHUB_OUTPUT"
+
+      - name: Open or update Issue on rebase or build failure
+        if: >-
+          steps.resolve-target.outputs.should_sync == 'true' &&
+          (steps.replay.outcome == 'failure' || steps.build.outcome == 'failure')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TARGET_REF: ${{ steps.resolve-target.outputs.target_ref }}
+          TARGET_SHA: ${{ steps.resolve-target.outputs.target_sha }}
+          CONFLICT_FILES: ${{ steps.replay.outputs.conflict_files || '(build/test failure after clean cherry-pick)' }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          LABEL_NAME="upstream-sync-conflict"
+          gh label create "$LABEL_NAME" --color "D93F0B" --description "Upstream Bitwarden sync requires manual attention" 2>/dev/null || true
+
+          TITLE="[Clef Upstream Sync] Failed to auto-sync onto ${TARGET_REF}"
+          BODY=$(cat <<EOF
+          ## Upstream Auto-Sync Failure
+
+          The automated sync workflow could not cleanly apply or build the Cloudflare Clef patch against upstream **\`${TARGET_REF}\`** (\`${TARGET_SHA}\`).
+
+          - **Workflow Run**: ${RUN_URL}
+          - **Replay Status**: \`${{ steps.replay.outcome }}\`
+          - **Build/Test Status**: \`${{ steps.build.outcome }}\`
+          - **Conflicting Files**: \`${CONFLICT_FILES}\`
+
+          ### Local Resolution Steps
+          \`\`\`bash
+          git fetch origin main
+          git remote add upstream https://github.com/bitwarden/clients.git 2>/dev/null || true
+          git fetch upstream --tags
+          BASE_SHA=\$(jq -r '.baseCommit' .clef-upstream.json)
+          git checkout -b fix/sync-${TARGET_REF} ${TARGET_REF}
+          git cherry-pick \${BASE_SHA}..origin/main
+          # Resolve any conflicts, update .clef-upstream.json baseCommit to ${TARGET_SHA}, then push to main
+          \`\`\`
+          EOF
+          )
+
+          EXISTING_ISSUE=$(gh issue list --label "$LABEL_NAME" --state open --search "$TARGET_REF in:title" --json number --jq '.[0].number // empty')
+          if [[ -n "$EXISTING_ISSUE" ]]; then
+            gh issue comment "$EXISTING_ISSUE" --body "$BODY"
+          else
+            gh issue create --title "$TITLE" --label "$LABEL_NAME" --body "$BODY"
+          fi
+          exit 1
+
+      - name: Update main branch and publish GitHub Release
+        if: >-
+          steps.resolve-target.outputs.should_sync == 'true' &&
+          steps.replay.outcome == 'success' &&
+          steps.build.outcome == 'success'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TARGET_REF: ${{ steps.resolve-target.outputs.target_ref }}
+          TARGET_SHA: ${{ steps.resolve-target.outputs.target_sha }}
+          RELEASE_TAG: ${{ steps.resolve-target.outputs.release_tag }}
+          ZIP_NAME: ${{ steps.build.outputs.zip_name }}
+          EXT_VER: ${{ steps.replay.outputs.ext_version }}
+        run: |
+          set -euo pipefail
+
+          # Tag previous main tip as a safety backup before advancing main to the rebased tree
+          PREV_MAIN_SHA=$(git rev-parse origin/main)
+          BACKUP_TAG="backup/pre-${RELEASE_TAG}-${PREV_MAIN_SHA:0:7}"
+          git tag -f "$BACKUP_TAG" "$PREV_MAIN_SHA"
+          git push origin "refs/tags/${BACKUP_TAG}" --force
+
+          git tag -f "$RELEASE_TAG" clef-sync-candidate
+          git push origin clef-sync-candidate:refs/heads/main --force-with-lease
+          git push origin "refs/tags/${RELEASE_TAG}" --force
+
+          NOTES=$(cat <<EOF
+          ## Bitwarden Chrome Extension + Cloudflare Clef (${RELEASE_TAG})
+
+          - **Upstream Base**: \`bitwarden/clients\` \`${TARGET_REF}\` (\`${TARGET_SHA:0:7}\`)
+          - **Extension Version**: \`${EXT_VER}\` (Manifest V3 / Chrome)
+          - **Included Features**:
+            - Cloudflare Clef (\`@cf/cloudflare/clef-flash\` / \`@cf/cloudflare/clef\`) automatic input field classification (Login, Identity/Address, Japanese split fields, Credit Cards, Custom Fields)
+            - Dedicated **"Clefで自動入力" (Autofill with Clef)** popup action & right-click context menu
+
+          ### Installation / Update
+          Download \`${ZIP_NAME}\`, extract it into your local unpacked extension directory (or run \`tools/update-local-extension.ps1\` / \`.sh\`), and click **Reload** on \`chrome://extensions\`.
+          EOF
+          )
+
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" "$ZIP_NAME" "${ZIP_NAME}.sha256" --clobber
+          else
+            gh release create "$RELEASE_TAG" "$ZIP_NAME" "${ZIP_NAME}.sha256" \
+              --title "Bitwarden + Clef (${TARGET_REF})" \
+              --notes "$NOTES"
+          fi
