@@ -38,6 +38,10 @@ import {
   FillAssistEventReceiver,
   isFillAssistEvent,
 } from "../autofill/background/fill-assist-event-receiver";
+import {
+  CLEF_FILL_CIPHER_FOR_POPUP_COMMAND,
+  CLEF_TEST_CONNECTION_COMMAND,
+} from "../autofill/clef/clef-types";
 import { isDefaultPasswordManagerPromptFeatureEnabled } from "../autofill/default-password-manager-prompt-feature.util";
 import { DefaultPasswordManagerPromptStateAccessor } from "../autofill/default-password-manager-prompt-state.accessor";
 import { completePendingDefaultPasswordManagerApply } from "../autofill/default-password-manager-session.util";
@@ -123,6 +127,8 @@ export default class RuntimeBackground {
         "getUrlAutofillTargetingRules",
         "collectPageDetailsForPopup",
         "fillCipherForPopup",
+        CLEF_FILL_CIPHER_FOR_POPUP_COMMAND,
+        CLEF_TEST_CONNECTION_COMMAND,
         "getBitwardenAutofillAttributeSettings",
         VaultMessages.checkBwInstalled,
         GET_CIPHER_LIST_VIEWS,
@@ -224,6 +230,38 @@ export default class RuntimeBackground {
         // content-script-placed message.
         // eslint-disable-next-line no-restricted-syntax
         return await this.autofillOrchestrator.unsafeAutofillTabWithCipher(targetTab, cipher);
+      }
+      case CLEF_FILL_CIPHER_FOR_POPUP_COMMAND: {
+        if (!BrowserApi.senderIsInternal(sender, this.logService)) {
+          return AUTOFILL_DENIED;
+        }
+        const targetTab = await BrowserApi.getTab(msg.tabId);
+        if (targetTab == null || targetTab.url !== msg.tabUrl) {
+          return AUTOFILL_DENIED;
+        }
+        const activeUserId = await firstValueFrom(
+          this.accountService.activeAccount$.pipe(map((account) => account?.id)),
+        );
+        if (activeUserId == null) {
+          return AUTOFILL_DENIED;
+        }
+        const [cipher] = await this.main.fillCipherPolicy.ciphersForIds(
+          activeUserId,
+          [msg.cipherId],
+          CipherUse.UserFill,
+        );
+        if (cipher == null || !this.main.clefAutofillService) {
+          return AUTOFILL_DENIED;
+        }
+        return await this.main.clefAutofillService.autofillTabWithClef(targetTab, cipher);
+      }
+      case CLEF_TEST_CONNECTION_COMMAND: {
+        if (!BrowserApi.senderIsInternal(sender, this.logService) || !this.main.clefApiClient) {
+          return { ok: false, latencyMs: 0, message: "Unauthorized sender" };
+        }
+        const settingsToTest =
+          msg.settings ?? (await this.main.clefSettingsService.getSettings());
+        return await this.main.clefApiClient.testConnection(settingsToTest);
       }
       case AutofillMessageCommand.collectPageDetailsResponse: {
         // FIXME (PM-44218): remove this case once `browser-interactions-testing` triggers autofill

@@ -216,6 +216,7 @@ import { ExtensionDeviceManagementComponentService } from "../../auth/services/e
 import { ExtensionTwoFactorAuthComponentService } from "../../auth/services/extension-two-factor-auth-component.service";
 import { ExtensionTwoFactorAuthDuoComponentService } from "../../auth/services/extension-two-factor-auth-duo-component.service";
 import { ExtensionTwoFactorAuthWebAuthnComponentService } from "../../auth/services/extension-two-factor-auth-webauthn-component.service";
+import { ClefSettingsService } from "../../autofill/clef/clef-settings.service";
 import { AutofillLifecycleService } from "../../autofill/services/abstractions/autofill-lifecycle.service";
 import { AutofillService as AutofillServiceAbstraction } from "../../autofill/services/abstractions/autofill.service";
 import { FillCipherPolicy } from "../../autofill/services/abstractions/fill-cipher-policy";
@@ -988,6 +989,11 @@ const safeProviders: SafeProvider[] = [
     provide: SHARE_ITEM_PRESENTER,
     useExisting: BrowserShareItemPresenter,
     deps: [],
+  }),
+  safeProvider({
+    provide: ClefSettingsService,
+    useClass: ClefSettingsService,
+    deps: [StateProvider],
   }),
 ];
 

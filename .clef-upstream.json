@@ -1,0 +1,6 @@
+{
+  "upstreamRepo": "https://github.com/bitwarden/clients.git",
+  "baseCommit": "e941fc449b48b452bdf1164ca508bd5d95c7f53d",
+  "baseVersion": "2026.12.0",
+  "lastSyncedRef": "upstream/main@e941fc4"
+}

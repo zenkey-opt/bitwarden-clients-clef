@@ -44,6 +44,15 @@ import {
   ADD_TO_LOCKED_VAULT_PENDING_NOTIFICATIONS,
   RETRY_SENDER,
 } from "../background/abstractions/notification.background";
+import {
+  CLEF_MENU_CARD_ID,
+  CLEF_MENU_IDENTITY_ID,
+  clefParentCategoryToCipherType,
+  isClefMenuId,
+  isClefNoopAction,
+  parseClefMenuId,
+} from "../clef/clef-context-menu";
+import { CLEF_LOAD_ACTION } from "../clef/clef-types";
 import { AutofillTriageService } from "../services/abstractions/autofill-triage.service";
 import { CipherUse, FillCipherPolicy } from "../services/abstractions/fill-cipher-policy";
 import { WebmapperDraftService } from "../services/webmapper-draft.service";
@@ -118,6 +127,7 @@ export class ContextMenuClickedHandler {
     private webmapperDrafts: WebmapperDraftService,
     private intraprocessMessageSender: IntraprocessMessageSender,
     private fillCipherPolicy: FillCipherPolicy,
+    private clefAutofillAction?: AutofillAction,
   ) {}
 
   async run(info: chrome.contextMenus.OnClickData, tab: chrome.tabs.Tab) {
@@ -128,6 +138,10 @@ export class ContextMenuClickedHandler {
     const menuItemId = String(info.menuItemId);
     if (isWebmapperMenuId(menuItemId)) {
       await this.webmapperAction(menuItemId, info, tab);
+      return;
+    }
+    if (isClefMenuId(menuItemId)) {
+      await this.clefAction(menuItemId, info, tab);
       return;
     }
 
@@ -152,6 +166,11 @@ export class ContextMenuClickedHandler {
 
   async cipherAction(info: chrome.contextMenus.OnClickData, tab: chrome.tabs.Tab) {
     if (!tab) {
+      return;
+    }
+
+    if (isClefMenuId(String(info.menuItemId))) {
+      await this.clefAction(String(info.menuItemId), info, tab);
       return;
     }
 
@@ -312,6 +331,93 @@ export class ContextMenuClickedHandler {
 
         break;
     }
+  }
+
+  private async clefAction(
+    rawMenuItemId: string,
+    info: chrome.contextMenus.OnClickData,
+    tab: chrome.tabs.Tab,
+  ) {
+    if (!tab || !this.clefAutofillAction) {
+      return;
+    }
+
+    const parsed = parseClefMenuId(rawMenuItemId);
+    if (!parsed) {
+      return;
+    }
+
+    if ((await this.authService.getAuthStatus()) < AuthenticationStatus.Unlocked) {
+      await openUnlockPopout(tab, () =>
+        this.intraprocessMessageSender.send(ADD_TO_LOCKED_VAULT_PENDING_NOTIFICATIONS, {
+          data: {
+            commandToRetry: {
+              message: { command: ExtensionCommand.NoopCommand, contextMenuOnClickData: info },
+              [RETRY_SENDER]: { tab: tab },
+            },
+            target: "contextmenus.background",
+          },
+        }),
+      );
+      return;
+    }
+
+    const activeUserId = await firstValueFrom(
+      this.accountService.activeAccount$.pipe(getOptionalUserId),
+    );
+    if (activeUserId == null) {
+      return;
+    }
+
+    const creationType = this.getCipherCreationType(parsed.cipherOrActionId);
+    if (creationType) {
+      await this.accountService.setAccountActivity(activeUserId, new Date());
+      await openAddEditVaultItemPopout(tab, { cipherType: creationType });
+      return;
+    }
+
+    let cipher: CipherView | undefined;
+    if (isClefNoopAction(parsed.cipherOrActionId)) {
+      if (!tab.url) {
+        return;
+      }
+      const targetType = clefParentCategoryToCipherType(parsed.parentCategory);
+      const additionalTypes =
+        parsed.parentCategory === CLEF_MENU_IDENTITY_ID
+          ? [CipherType.Identity]
+          : parsed.parentCategory === CLEF_MENU_CARD_ID
+            ? [CipherType.Card]
+            : [];
+      const ciphers = await this.fillCipherPolicy.ciphersForUrl(
+        tab.url,
+        activeUserId,
+        CipherUse.UserFill,
+        { includeOtherTypes: additionalTypes },
+      );
+      cipher = ciphers.find((c) => c.type === targetType) ?? ciphers[0];
+    } else {
+      [cipher] = await this.fillCipherPolicy.ciphersForIds(
+        activeUserId,
+        [parsed.cipherOrActionId],
+        CipherUse.UserFill,
+      );
+    }
+
+    if (!cipher) {
+      return;
+    }
+
+    await this.accountService.setAccountActivity(activeUserId, new Date());
+
+    if (await this.isPasswordRepromptRequired(cipher)) {
+      await openVaultItemPasswordRepromptPopout(tab, {
+        cipherId: cipher.id,
+        action: CLEF_LOAD_ACTION,
+      });
+      return;
+    }
+
+    await this.clefAutofillAction(tab, cipher);
   }
 
   private async autofillTriageAction(info: chrome.contextMenus.OnClickData, tab: chrome.tabs.Tab) {

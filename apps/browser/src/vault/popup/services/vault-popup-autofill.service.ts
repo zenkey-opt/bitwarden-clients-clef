@@ -34,6 +34,12 @@ import { LoginUriView } from "@bitwarden/common/vault/models/view/login-uri.view
 import { ToastService } from "@bitwarden/components";
 import { PasswordRepromptService } from "@bitwarden/vault";
 
+import { getClefStrings } from "../../../autofill/clef/clef-i18n";
+import {
+  CLEF_FILL_CIPHER_FOR_POPUP_COMMAND,
+  ClefAutofillResult,
+  ClefErrorCodes,
+} from "../../../autofill/clef/clef-types";
 import { AutofillOutcome } from "../../../autofill/enums/autofill-outcome.enum";
 import { PageDetail } from "../../../autofill/services/abstractions/autofill.service";
 import { InlineMenuFieldQualificationService } from "../../../autofill/services/inline-menu-field-qualification.service";
@@ -340,6 +346,78 @@ export class VaultPopupAutofillService {
     return true;
   }
 
+  private async _internalDoClefAutofill(
+    cipher: CipherView,
+    tab: chrome.tabs.Tab,
+    skipPasswordReprompt = false,
+  ): Promise<boolean> {
+    if (
+      !skipPasswordReprompt &&
+      cipher.reprompt !== CipherRepromptType.None &&
+      !(await this.passwordRepromptService.showPasswordPrompt())
+    ) {
+      return false;
+    }
+
+    const clefStrings = getClefStrings(this.i18nService.translationLocale);
+
+    if (tab == null) {
+      this.toastService.showToast({
+        variant: "error",
+        title: null,
+        message: this.i18nService.t("autofillError"),
+      });
+      return false;
+    }
+
+    try {
+      const response = await BrowserApi.sendMessageWithResponse<{
+        result?: ClefAutofillResult;
+        error?: { message?: string };
+      }>(CLEF_FILL_CIPHER_FOR_POPUP_COMMAND, {
+        tabId: tab.id,
+        tabUrl: tab.url,
+        cipherId: cipher.id,
+      });
+
+      const fillResult = response?.result;
+      if (!fillResult || !didFillOccur(fillResult) || fillResult.outcome !== AutofillOutcome.Filled) {
+        if (fillResult && shouldAutoCopyTotp(fillResult)) {
+          this.platformUtilService.copyToClipboard(fillResult.totp, { window: window });
+        }
+        let errorMessage = clefStrings.errorNoFieldsMatched;
+        if (fillResult?.clefErrorCode === ClefErrorCodes.Disabled) {
+          errorMessage = clefStrings.errorDisabled;
+        } else if (fillResult?.clefErrorCode === ClefErrorCodes.NotConfigured) {
+          errorMessage = clefStrings.errorNotConfigured;
+        } else if (fillResult?.clefErrorCode === ClefErrorCodes.ApiError) {
+          errorMessage = fillResult.clefErrorMessage
+            ? `${clefStrings.errorApiFailed}: ${fillResult.clefErrorMessage}`
+            : clefStrings.errorApiFailed;
+        } else if (response?.error?.message) {
+          errorMessage = `${clefStrings.errorApiFailed}: ${response.error.message}`;
+        }
+
+        this.toastService.showToast({
+          variant: "error",
+          title: null,
+          message: errorMessage,
+        });
+        return false;
+      }
+
+      if (shouldAutoCopyTotp(fillResult)) {
+        this.platformUtilService.copyToClipboard(fillResult.totp, { window: window });
+      }
+    } catch (e: unknown) {
+      this._reportAutofillFailure(e);
+      return false;
+    }
+
+    await this.handleAutofillSuggestionUsed({ cipherId: cipher.id });
+    return true;
+  }
+
   private _reportAutofillFailure(e?: unknown) {
     if (e) {
       this.logService.error(e);
@@ -408,6 +486,54 @@ export class VaultPopupAutofillService {
     }
 
     return filled;
+  }
+
+  async doClefAutofill(
+    cipher: CipherView,
+    closePopup = true,
+    skipPasswordReprompt = false,
+  ): Promise<boolean> {
+    const tab = await firstValueFrom(this.currentAutofillTab$);
+    const filled = await this._internalDoClefAutofill(cipher, tab, skipPasswordReprompt);
+
+    if (filled && closePopup) {
+      await this._closePopup(cipher, tab);
+    }
+
+    return filled;
+  }
+
+  async doClefAutofillAndSave(
+    cipher: CipherView,
+    closePopup = true,
+    skipPasswordReprompt = false,
+  ): Promise<boolean> {
+    if (cipher.type !== CipherType.Login) {
+      return false;
+    }
+
+    const tab = await firstValueFrom(this.currentAutofillTab$);
+    const filled = await this._internalDoClefAutofill(cipher, tab, skipPasswordReprompt);
+    if (!filled) {
+      return false;
+    }
+
+    const didSaveUri = await this._saveNewUri(cipher, tab);
+    if (!didSaveUri) {
+      return false;
+    }
+
+    if (closePopup) {
+      await this._closePopup(cipher, tab);
+    } else {
+      this.toastService.showToast({
+        variant: "success",
+        title: null,
+        message: this.i18nService.t("autoFillSuccessAndSavedUri"),
+      });
+    }
+
+    return true;
   }
 
   /**

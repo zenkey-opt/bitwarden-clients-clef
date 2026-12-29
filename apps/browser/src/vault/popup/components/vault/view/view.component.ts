@@ -5,7 +5,7 @@ import { Component, inject } from "@angular/core";
 import { takeUntilDestroyed, toSignal } from "@angular/core/rxjs-interop";
 import { FormsModule } from "@angular/forms";
 import { ActivatedRoute, Router } from "@angular/router";
-import { firstValueFrom, Observable, switchMap, of } from "rxjs";
+import { firstValueFrom, map, Observable, switchMap, of } from "rxjs";
 
 import { JslibModule } from "@bitwarden/angular/jslib.module";
 import { BrowserPremiumUpgradePromptService } from "@bitwarden/browser/billing/popup/services/browser-premium-upgrade-prompt.service";
@@ -60,6 +60,9 @@ import {
   PasswordRepromptService,
 } from "@bitwarden/vault";
 
+import { getClefStrings } from "../../../../../autofill/clef/clef-i18n";
+import { ClefSettingsService } from "../../../../../autofill/clef/clef-settings.service";
+import { CLEF_LOAD_ACTION } from "../../../../../autofill/clef/clef-types";
 import { sendExtensionMessage } from "../../../../../autofill/utils/index";
 import { BrowserApi } from "../../../../../platform/browser/browser-api";
 import BrowserPopupUtils from "../../../../../platform/browser/browser-popup-utils";
@@ -86,6 +89,7 @@ import {
  */
 type LoadAction =
   | typeof AUTOFILL_ID
+  | typeof CLEF_LOAD_ACTION
   | typeof SHOW_AUTOFILL_BUTTON
   | typeof COPY_USERNAME_ID
   | typeof COPY_PASSWORD_ID
@@ -121,6 +125,13 @@ type LoadAction =
 })
 export class ViewComponent {
   private readonly configService = inject(ConfigService);
+  private readonly clefSettingsService = inject(ClefSettingsService, { optional: true });
+  private readonly clefEnabled = toSignal(
+    this.clefSettingsService
+      ? this.clefSettingsService.settings$.pipe(map((s) => s.enabled))
+      : of(true),
+    { initialValue: true },
+  );
 
   private activeUserId: UserId;
 
@@ -201,7 +212,7 @@ export class ViewComponent {
             // The cipher details can flash on the screen before the popout closes,
             // pass `null` to prevent this.
             if (
-              [AUTOFILL_ID, COPY_PASSWORD_ID, COPY_VERIFICATION_CODE_ID].includes(
+              [AUTOFILL_ID, CLEF_LOAD_ACTION, COPY_PASSWORD_ID, COPY_VERIFICATION_CODE_ID].includes(
                 this.loadAction,
               ) &&
               success === false &&
@@ -397,6 +408,65 @@ export class ViewComponent {
     );
   }
 
+  get clefAutofillLabel(): string {
+    return getClefStrings(this.i18nService.translationLocale).autofillWithClef;
+  }
+
+  showClefAutofillButton(): boolean {
+    if (!this.clefEnabled() || !this.showAutofillButton()) {
+      return false;
+    }
+    return ([CipherType.Login, CipherType.Card, CipherType.Identity] as CipherType[]).includes(
+      CipherViewLikeUtils.getType(this.cipher),
+    );
+  }
+
+  async doClefAutofill() {
+    if (CipherViewLikeUtils.getType(this.cipher) !== CipherType.Login) {
+      await this.vaultPopupAutofillService.doClefAutofill(this.cipher, true, true);
+      return;
+    }
+
+    const currentTab = await firstValueFrom(this.vaultPopupAutofillService.currentAutofillTab$);
+
+    if (!currentTab?.url) {
+      await this.dialogService.openSimpleDialog({
+        title: { key: "error" },
+        content: { key: "errorGettingAutoFillData" },
+        type: "danger",
+      });
+      return;
+    }
+
+    if (await this._domainMatched(currentTab)) {
+      await this.vaultPopupAutofillService.doClefAutofill(this.cipher, true, true);
+      return;
+    }
+
+    const ref = AutofillConfirmationDialogComponent.open(this.dialogService, {
+      data: {
+        currentUrl: currentTab?.url || "",
+        savedUris: this.cipher.login?.uris?.filter((u) => u.uri) ?? [],
+        viewOnly:
+          !this.cipher.edit ||
+          RestrictedCipherPolicy.isRestricted(this.storedCipher ?? this.cipher),
+      },
+    });
+
+    const result = await firstValueFrom(ref.closed);
+
+    switch (result) {
+      case AutofillConfirmationDialogResult.Canceled:
+        return;
+      case AutofillConfirmationDialogResult.AutofilledOnly:
+        await this.vaultPopupAutofillService.doClefAutofill(this.cipher, true, true);
+        return;
+      case AutofillConfirmationDialogResult.AutofillAndUrlAdded:
+        await this.vaultPopupAutofillService.doClefAutofillAndSave(this.cipher, true, true);
+        return;
+    }
+  }
+
   async doAutofill() {
     //for non login types that are still auto-fillable
     if (CipherViewLikeUtils.getType(this.cipher) !== CipherType.Login) {
@@ -491,6 +561,9 @@ export class ViewComponent {
         return;
       case AUTOFILL_ID:
         actionSuccess = await this.vaultPopupAutofillService.doAutofill(cipher, false);
+        break;
+      case CLEF_LOAD_ACTION:
+        actionSuccess = await this.vaultPopupAutofillService.doClefAutofill(cipher, false);
         break;
       case COPY_USERNAME_ID:
         actionSuccess = await this.copyCipherFieldService.copy(

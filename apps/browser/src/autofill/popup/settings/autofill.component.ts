@@ -69,6 +69,7 @@ import { devFlagEnabled } from "../../../platform/flags";
 import { PopOutComponent } from "../../../platform/popup/components/pop-out.component";
 import { PopupHeaderComponent } from "../../../platform/popup/layout/popup-header.component";
 import { PopupPageComponent } from "../../../platform/popup/layout/popup-page.component";
+import { ClefSettingsCardComponent } from "../../clef/popup/clef-settings-card.component";
 
 import { FillAssistPopoverComponent } from "./fill-assist-popover/fill-assist-popover.component";
 
@@ -81,6 +82,7 @@ import { FillAssistPopoverComponent } from "./fill-assist-popover/fill-assist-po
     CalloutModule,
     CardComponent,
     CheckboxModule,
+    ClefSettingsCardComponent,
     CommonModule,
     FillAssistPopoverComponent,
     FormFieldModule,

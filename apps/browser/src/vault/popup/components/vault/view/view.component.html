@@ -23,6 +23,19 @@
           {{ "autofillVerb" | i18n }}
         </button>
       }
+      @if (showClefAutofillButton()) {
+        <button
+          type="button"
+          class="tw-mt-2"
+          slot="button"
+          bitButton
+          buttonType="secondary"
+          block
+          (click)="doClefAutofill()"
+        >
+          {{ clefAutofillLabel }}
+        </button>
+      }
       @if (allows(RestrictedCipherAction.Share)) {
         <app-share-button
           [cipher]="cipher"

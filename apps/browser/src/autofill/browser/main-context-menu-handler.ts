@@ -31,6 +31,15 @@ import { CipherView } from "@bitwarden/common/vault/models/view/cipher.view";
 import { RestrictedItemTypesService } from "@bitwarden/common/vault/services/restricted-item-types.service";
 
 import { devFlagEnabled } from "../../platform/flags";
+import {
+  buildClefCipherMenuItemId,
+  CLEF_MENU_CARD_ID,
+  CLEF_MENU_IDENTITY_ID,
+  CLEF_MENU_LOGIN_ID,
+  clefInitContextMenuItems,
+  clefNoItemsMenuEntries,
+} from "../clef/clef-context-menu";
+import { ClefSettingsService } from "../clef/clef-settings.service";
 import { webmapperContextMenuItems } from "../webmapper/menu";
 
 import { InitContextMenuItems } from "./abstractions/main-context-menu-handler";
@@ -43,6 +52,7 @@ function separatorIds() {
 export class MainContextMenuHandler {
   static existingMenuItems: Set<string> = new Set();
   initRunning = false;
+  private clefMenuActive = false;
   private initContextMenuItems: InitContextMenuItems[] = (() => {
     const nextSeparator = separatorIds();
     return [
@@ -185,6 +195,7 @@ export class MainContextMenuHandler {
     private accountService: AccountService,
     private restrictedItemTypesService: RestrictedItemTypesService,
     private configService: ConfigService,
+    private clefSettingsService?: ClefSettingsService,
   ) {}
 
   /**
@@ -228,11 +239,20 @@ export class MainContextMenuHandler {
       const enabledFlags = new Set(uniqueFlags.filter((_, i) => flagResults[i]));
 
       let items = this.initContextMenuItems;
+      const clefEnabled = this.clefSettingsService
+        ? (await this.clefSettingsService.getSettings()).enabled
+        : false;
+      this.clefMenuActive = clefEnabled;
+      if (clefEnabled) {
+        items = [...items, ...clefInitContextMenuItems(this.i18nService.translationLocale)];
+      }
       if (!hasPremium) {
         items = items.filter((i) => !i.requiresPremiumAccess);
       }
       if (isCardRestricted) {
-        items = items.filter((i) => !i.id?.startsWith(AUTOFILL_CARD_ID));
+        items = items.filter(
+          (i) => !i.id?.startsWith(AUTOFILL_CARD_ID) && i.id !== CLEF_MENU_CARD_ID,
+        );
       }
       if (uniqueFlags.length) {
         items = items.filter(
@@ -388,6 +408,43 @@ export class MainContextMenuHandler {
       if ((!cipher || cipher.type === CipherType.Identity) && optionId !== CREATE_LOGIN_ID) {
         await createChildItem(AUTOFILL_IDENTITY_ID);
       }
+
+      if (this.clefMenuActive) {
+        const createClefChildItem = async (parentCategoryId: string) => {
+          const menuItemId = buildClefCipherMenuItemId(parentCategoryId, optionId);
+          if (
+            !MainContextMenuHandler.existingMenuItems.has(parentCategoryId) ||
+            MainContextMenuHandler.existingMenuItems.has(menuItemId)
+          ) {
+            return;
+          }
+          await MainContextMenuHandler.create({
+            type: "normal",
+            id: menuItemId,
+            parentId: parentCategoryId,
+            title: sanitizedTitle,
+            contexts: ["all"],
+          });
+        };
+
+        if (
+          !cipher ||
+          (cipher.type === CipherType.Login &&
+            (!Utils.isNullOrEmpty(cipher.login?.username) ||
+              !Utils.isNullOrEmpty(cipher.login?.password) ||
+              !Utils.isNullOrEmpty(cipher.login?.totp)))
+        ) {
+          await createClefChildItem(CLEF_MENU_LOGIN_ID);
+        }
+
+        if ((!cipher || cipher.type === CipherType.Card) && optionId !== CREATE_LOGIN_ID) {
+          await createClefChildItem(CLEF_MENU_CARD_ID);
+        }
+
+        if ((!cipher || cipher.type === CipherType.Identity) && optionId !== CREATE_LOGIN_ID) {
+          await createClefChildItem(CLEF_MENU_IDENTITY_ID);
+        }
+      }
     } catch (error) {
       if (error instanceof Error) {
         this.logService.warning(error.message);
@@ -419,7 +476,13 @@ export class MainContextMenuHandler {
 
   async removeBlockedUriMenuItems() {
     try {
-      for (const menuItem of this.initContextMenuItems) {
+      const itemsToCheck = this.clefMenuActive
+        ? [
+            ...this.initContextMenuItems,
+            ...clefInitContextMenuItems(this.i18nService.translationLocale),
+          ]
+        : this.initContextMenuItems;
+      for (const menuItem of itemsToCheck) {
         if (menuItem.requiresUnblockedUri && menuItem.id) {
           await MainContextMenuHandler.remove(menuItem.id);
         }
@@ -436,6 +499,15 @@ export class MainContextMenuHandler {
       for (const menuItem of this.noCardsContextMenuItems) {
         await MainContextMenuHandler.create(menuItem);
       }
+      if (this.clefMenuActive && MainContextMenuHandler.existingMenuItems.has(CLEF_MENU_CARD_ID)) {
+        for (const menuItem of clefNoItemsMenuEntries(
+          CLEF_MENU_CARD_ID,
+          this.i18nService.t("noCards"),
+          this.i18nService.t("addCardMenu"),
+        )) {
+          await MainContextMenuHandler.create(menuItem);
+        }
+      }
     } catch (error) {
       if (error instanceof Error) {
         this.logService.warning(error.message);
@@ -448,6 +520,18 @@ export class MainContextMenuHandler {
       for (const menuItem of this.noIdentitiesContextMenuItems) {
         await MainContextMenuHandler.create(menuItem);
       }
+      if (
+        this.clefMenuActive &&
+        MainContextMenuHandler.existingMenuItems.has(CLEF_MENU_IDENTITY_ID)
+      ) {
+        for (const menuItem of clefNoItemsMenuEntries(
+          CLEF_MENU_IDENTITY_ID,
+          this.i18nService.t("noIdentities"),
+          this.i18nService.t("addIdentityMenu"),
+        )) {
+          await MainContextMenuHandler.create(menuItem);
+        }
+      }
     } catch (error) {
       if (error instanceof Error) {
         this.logService.warning(error.message);
@@ -459,6 +543,17 @@ export class MainContextMenuHandler {
     try {
       for (const menuItem of this.noLoginsContextMenuItems) {
         await MainContextMenuHandler.create(menuItem);
+      }
+      if (this.clefMenuActive && MainContextMenuHandler.existingMenuItems.has(CLEF_MENU_LOGIN_ID)) {
+        for (const menuItem of clefNoItemsMenuEntries(
+          CLEF_MENU_LOGIN_ID,
+          this.i18nService.t("noMatchingLogins"),
+          this.i18nService.t("addLoginMenu"),
+        )) {
+          if (!menuItem.id?.endsWith(CREATE_LOGIN_ID)) {
+            await MainContextMenuHandler.create(menuItem);
+          }
+        }
       }
 
       await this.loadOptions(this.i18nService.t("addLoginMenu"), CREATE_LOGIN_ID);

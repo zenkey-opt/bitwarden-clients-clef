@@ -1,0 +1,146 @@
+<bit-section>
+  <form [formGroup]="clefForm" (ngSubmit)="saveSettings()">
+    <bit-section-header>
+      <h2 id="clef-autofill-settings" bitTypography="h6">{{ strings.settingsSectionTitle }}</h2>
+    </bit-section-header>
+    <bit-card>
+      <bit-hint class="tw-mb-4 tw-block tw-text-sm">
+        {{ strings.settingsSectionDesc }}
+      </bit-hint>
+
+      <bit-form-control>
+        <input formControlName="enabled" bitCheckbox id="clef-enabled" type="checkbox" />
+        <bit-label for="clef-enabled">{{ strings.enableClefLabel }}</bit-label>
+      </bit-form-control>
+
+      <bit-form-field>
+        <bit-label for="clef-connection-mode">{{ strings.connectionModeLabel }}</bit-label>
+        <bit-select formControlName="connectionMode" bitInput id="clef-connection-mode">
+          @for (opt of connectionModeOptions; track opt.value) {
+            <bit-option [label]="opt.name" [value]="opt.value"></bit-option>
+          }
+        </bit-select>
+      </bit-form-field>
+
+      @if (connectionMode() === ClefConnectionModes.Direct) {
+        <bit-form-field>
+          <bit-label for="clef-account-id">{{ strings.accountIdLabel }}</bit-label>
+          <input
+            bitInput
+            id="clef-account-id"
+            type="text"
+            formControlName="cloudflareAccountId"
+            autocomplete="off"
+          />
+          <bit-hint class="tw-text-sm">{{ strings.accountIdHint }}</bit-hint>
+        </bit-form-field>
+
+        <bit-form-field>
+          <bit-label for="clef-api-token">{{ strings.apiTokenLabel }}</bit-label>
+          <input
+            bitInput
+            id="clef-api-token"
+            type="password"
+            formControlName="cloudflareApiToken"
+            autocomplete="off"
+          />
+          <bit-hint class="tw-text-sm">{{ strings.apiTokenHint }}</bit-hint>
+        </bit-form-field>
+      } @else {
+        <bit-form-field>
+          <bit-label for="clef-worker-url">{{ strings.workerUrlLabel }}</bit-label>
+          <input
+            bitInput
+            id="clef-worker-url"
+            type="text"
+            formControlName="workerEndpointUrl"
+            autocomplete="off"
+          />
+          <bit-hint class="tw-text-sm">{{ strings.workerUrlHint }}</bit-hint>
+        </bit-form-field>
+
+        <bit-form-field>
+          <bit-label for="clef-worker-token">{{ strings.workerAuthTokenLabel }}</bit-label>
+          <input
+            bitInput
+            id="clef-worker-token"
+            type="password"
+            formControlName="workerAuthToken"
+            autocomplete="off"
+          />
+          <bit-hint class="tw-text-sm">{{ strings.workerAuthTokenHint }}</bit-hint>
+        </bit-form-field>
+      }
+
+      <bit-form-field>
+        <bit-label for="clef-model">{{ strings.modelLabel }}</bit-label>
+        <bit-select formControlName="model" bitInput id="clef-model">
+          @for (opt of modelOptions; track opt.value) {
+            <bit-option [label]="opt.name" [value]="opt.value"></bit-option>
+          }
+        </bit-select>
+      </bit-form-field>
+
+      <bit-form-field>
+        <bit-label for="clef-threshold">{{ strings.confidenceThresholdLabel }}</bit-label>
+        <input
+          bitInput
+          id="clef-threshold"
+          type="number"
+          step="0.05"
+          min="0.05"
+          max="0.95"
+          formControlName="confidenceThreshold"
+        />
+        <bit-hint class="tw-text-sm">{{ strings.confidenceThresholdHint }}</bit-hint>
+      </bit-form-field>
+
+      <bit-form-control>
+        <input
+          formControlName="enableDomCache"
+          bitCheckbox
+          id="clef-enable-cache"
+          type="checkbox"
+        />
+        <bit-label for="clef-enable-cache">{{ strings.enableDomCacheLabel }}</bit-label>
+        <bit-hint class="tw-text-sm">{{ strings.enableDomCacheHint }}</bit-hint>
+      </bit-form-control>
+
+      <bit-form-control>
+        <input
+          formControlName="onlyEmptyFields"
+          bitCheckbox
+          id="clef-only-empty"
+          type="checkbox"
+        />
+        <bit-label for="clef-only-empty">{{ strings.onlyEmptyFieldsLabel }}</bit-label>
+      </bit-form-control>
+
+      @if (testResult(); as res) {
+        <div class="tw-mb-4">
+          <bit-callout [type]="res.ok ? 'success' : 'danger'">
+            <p class="tw-mb-0 tw-text-sm">{{ res.message }}</p>
+          </bit-callout>
+        </div>
+      }
+
+      <div class="tw-flex tw-flex-wrap tw-gap-2">
+        <button bitButton buttonType="primary" type="submit">
+          {{ strings.saveSettingsButton }}
+        </button>
+        <button
+          bitButton
+          buttonType="secondary"
+          type="button"
+          [disabled]="testingConnection()"
+          (click)="testConnection()"
+        >
+          {{ testingConnection() ? strings.testingConnectionButton : strings.testConnectionButton }}
+        </button>
+        <button bitButton buttonType="secondary" type="button" (click)="clearCache()">
+          {{ strings.clearCacheButton }}
+        </button>
+      </div>
+    </bit-card>
+  </form>
+</bit-section>

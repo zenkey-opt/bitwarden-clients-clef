@@ -1,0 +1,63 @@
+# OpenTofu / Terraform (cloudflare/cloudflare ~> 5.x) example definition
+
+variable "cloudflare_account_id" {
+  type = string
+}
+
+variable "cloudflare_zone_id" {
+  type = string
+}
+
+variable "clef_worker_hostname" {
+  type    = string
+  default = "clef.example.com"
+}
+
+resource "random_password" "bitwarden_clef_token" {
+  length  = 48
+  special = false
+}
+
+resource "cloudflare_workers_script" "bitwarden_clef" {
+  account_id         = var.cloudflare_account_id
+  script_name        = "bitwarden-clef-proxy"
+  main_module        = "worker.js"
+  compatibility_date = "2026-12-01"
+
+  bindings = [
+    {
+      name = "AI"
+      type = "ai"
+    },
+    {
+      name = "CLEF_WORKER_AUTH_TOKEN"
+      type = "secret_text"
+      text = random_password.bitwarden_clef_token.result
+    },
+    {
+      name = "DEFAULT_CLEF_MODEL"
+      type = "plain_text"
+      text = "@cf/cloudflare/clef-flash"
+    },
+  ]
+
+  content = file("${path.module}/src/worker.mjs")
+}
+
+resource "cloudflare_workers_custom_domain" "bitwarden_clef" {
+  account_id = var.cloudflare_account_id
+  zone_id    = var.cloudflare_zone_id
+  hostname   = var.clef_worker_hostname
+  service    = cloudflare_workers_script.bitwarden_clef.script_name
+}
+
+output "bitwarden_clef_endpoint" {
+  value       = "https://${cloudflare_workers_custom_domain.bitwarden_clef.hostname}/decide"
+  description = "Worker endpoint URL for the Bitwarden Clef extension"
+}
+
+output "bitwarden_clef_auth_token" {
+  value       = random_password.bitwarden_clef_token.result
+  sensitive   = true
+  description = "Bearer auth token for the Bitwarden Clef extension"
+}

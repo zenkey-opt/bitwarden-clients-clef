@@ -360,7 +360,13 @@ import WebRequestBackground from "../autofill/background/web-request.background"
 import { CipherContextMenuHandler } from "../autofill/browser/cipher-context-menu-handler";
 import { ContextMenuClickedHandler } from "../autofill/browser/context-menu-clicked-handler";
 import { MainContextMenuHandler } from "../autofill/browser/main-context-menu-handler";
+import { ClefApiClient } from "../autofill/clef/clef-api.client";
+import { ClefAutofillService } from "../autofill/clef/clef-autofill.service";
+import { getClefStrings } from "../autofill/clef/clef-i18n";
+import { ClefSettingsService } from "../autofill/clef/clef-settings.service";
+import { ClefErrorCodes } from "../autofill/clef/clef-types";
 import { DefaultPasswordManagerPromptStateAccessor } from "../autofill/default-password-manager-prompt-state.accessor";
+import { AutofillOutcome } from "../autofill/enums/autofill-outcome.enum";
 import { Fido2Background as Fido2BackgroundAbstraction } from "../autofill/fido2/background/abstractions/fido2.background";
 import { Fido2Background } from "../autofill/fido2/background/fido2.background";
 import { PermissionsPolicyBackground } from "../autofill/fido2/background/permissions-policy/permissions-policy.background";
@@ -480,6 +486,9 @@ export default class MainBackground {
   autofillLifecycleService: AutofillLifecycleService;
   autofillService: AutofillServiceAbstraction;
   autofillOrchestrator: AutofillOrchestrator;
+  clefSettingsService: ClefSettingsService;
+  clefApiClient: ClefApiClient;
+  clefAutofillService: ClefAutofillService;
   containerService: ContainerService;
   auditService: AuditServiceAbstraction;
   authService: AuthServiceAbstraction;
@@ -1435,6 +1444,21 @@ export default class MainBackground {
       this.logService,
       this.fillCipherPolicy,
     );
+    this.clefSettingsService = new ClefSettingsService(this.stateProvider);
+    this.clefApiClient = new ClefApiClient();
+    this.clefAutofillService = new ClefAutofillService(
+      this.clefSettingsService,
+      this.clefApiClient,
+      this.autofillOrchestrator,
+      this.autofillSettingsService,
+      this.totpService,
+      this.billingAccountProfileStateService,
+      this.accountService,
+      this.eventCollectionService,
+      this.animationControlService,
+      this.logService,
+      (cipherId, userId) => this.cipherService.updateLastUsedDate(cipherId, userId),
+    );
     this.auditService = new AuditService(
       this.cryptoFunctionService,
       this.apiService,
@@ -1785,6 +1809,35 @@ export default class MainBackground {
       new WebmapperDraftService(this.stateProvider),
       this.#intraprocessMessageSender,
       this.fillCipherPolicy,
+      async (tab, cipher) => {
+        if (tab == null) {
+          return;
+        }
+        const result = await this.clefAutofillService.autofillTabWithClef(tab, cipher);
+        if (shouldAutoCopyTotp(result)) {
+          this.platformUtilsService.copyToClipboard(result.totp);
+        }
+        if (result.outcome !== AutofillOutcome.Filled && result.clefErrorCode) {
+          const clefStrings = getClefStrings(this.i18nService.translationLocale);
+          let message = clefStrings.errorNoFieldsMatched;
+          if (result.clefErrorCode === ClefErrorCodes.Disabled) {
+            message = clefStrings.errorDisabled;
+          } else if (result.clefErrorCode === ClefErrorCodes.NotConfigured) {
+            message = clefStrings.errorNotConfigured;
+          } else if (result.clefErrorCode === ClefErrorCodes.ApiError) {
+            message = result.clefErrorMessage
+              ? `${clefStrings.errorApiFailed}: ${result.clefErrorMessage}`
+              : clefStrings.errorApiFailed;
+          }
+          if (this.systemNotificationService.isSupported()) {
+            void this.systemNotificationService.create({
+              title: clefStrings.autofillWithClef,
+              body: message,
+              buttons: [],
+            });
+          }
+        }
+      },
     );
 
     this.contextMenusBackground = new ContextMenusBackground(
@@ -1822,6 +1875,7 @@ export default class MainBackground {
       this.accountService,
       this.restrictedItemTypesService,
       this.configService,
+      this.clefSettingsService,
     );
 
     this.cipherContextMenuHandler = new CipherContextMenuHandler(

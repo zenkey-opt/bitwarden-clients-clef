@@ -56,6 +56,8 @@ import {
   VAULT_ROW_ACTIONS,
 } from "@bitwarden/vault";
 
+import { getClefStrings } from "../../../../../autofill/clef/clef-i18n";
+import { ClefSettingsService } from "../../../../../autofill/clef/clef-settings.service";
 import { VaultPopupAutofillService } from "../../../services/vault-popup-autofill.service";
 import { AddEditQueryParams } from "../add-edit/add-edit.component";
 import {
@@ -131,6 +133,13 @@ export class ItemMoreOptionsComponent {
   protected readonly RestrictedCipherAction = RestrictedCipherAction;
   private readonly revealedCipherService = inject(RevealedCipherService);
   private readonly configService = inject(ConfigService);
+  private readonly clefSettingsService = inject(ClefSettingsService, { optional: true });
+  protected readonly clefEnabled = toSignal(
+    this.clefSettingsService
+      ? this.clefSettingsService.settings$.pipe(map((s) => s.enabled))
+      : of(true),
+    { initialValue: true },
+  );
 
   protected readonly featureBasedUpgradePaths = toSignal(
     this.configService.getFeatureFlag$(FeatureFlag.PM42214_FeatureBasedUpgradePaths),
@@ -264,6 +273,73 @@ export class ItemMoreOptionsComponent {
         [CipherType.Login, CipherType.Card, CipherType.Identity, CipherType.SshKey] as CipherType[]
       ).includes(CipherViewLikeUtils.getType(this.cipher))
     );
+  }
+
+  get canClefAutofill(): boolean {
+    return (
+      this.clefEnabled() &&
+      !this.isLocked &&
+      ([CipherType.Login, CipherType.Card, CipherType.Identity] as CipherType[]).includes(
+        CipherViewLikeUtils.getType(this.cipher),
+      )
+    );
+  }
+
+  get clefAutofillLabel(): string {
+    return getClefStrings(this.i18nService.translationLocale).autofillWithClef;
+  }
+
+  async doClefAutofill() {
+    const cipher = await this.cipherService.getFullCipherView(this.cipher);
+
+    if (!(await this.passwordRepromptService.passwordRepromptCheck(this.cipher))) {
+      return;
+    }
+
+    if (CipherViewLikeUtils.getType(cipher) !== CipherType.Login) {
+      await this.vaultPopupAutofillService.doClefAutofill(cipher, true, true);
+      return;
+    }
+
+    const currentTab = await firstValueFrom(this.vaultPopupAutofillService.currentAutofillTab$);
+
+    if (!currentTab?.url) {
+      await this.dialogService.openSimpleDialog({
+        title: { key: "error" },
+        content: { key: "errorGettingAutoFillData" },
+        type: "danger",
+      });
+      return;
+    }
+
+    if (await this._domainMatched(currentTab.url)) {
+      await this.vaultPopupAutofillService.doClefAutofill(cipher, true, true);
+      return;
+    }
+
+    const ref = AutofillConfirmationDialogComponent.open(this.dialogService, {
+      data: {
+        currentUrl: currentTab?.url || "",
+        savedUris: cipher.login?.uris?.filter((u) => u.uri) ?? [],
+        viewOnly:
+          !this.cipher.edit ||
+          RestrictedCipherPolicy.isRestricted(this.cipher) ||
+          this.revealedView() != null,
+      },
+    });
+
+    const result = await firstValueFrom(ref.closed);
+
+    switch (result) {
+      case AutofillConfirmationDialogResult.Canceled:
+        return;
+      case AutofillConfirmationDialogResult.AutofilledOnly:
+        await this.vaultPopupAutofillService.doClefAutofill(cipher, true, true);
+        return;
+      case AutofillConfirmationDialogResult.AutofillAndUrlAdded:
+        await this.vaultPopupAutofillService.doClefAutofillAndSave(cipher, false, true);
+        return;
+    }
   }
 
   get isLogin() {

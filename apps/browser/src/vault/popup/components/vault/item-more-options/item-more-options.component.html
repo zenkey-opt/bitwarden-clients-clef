@@ -13,6 +13,11 @@
           {{ "autofillVerb" | i18n }}
         </button>
       }
+      @if (canClefAutofill && (autofillAllowed$ | async)) {
+        <button type="button" bitMenuItem (click)="doClefAutofill()">
+          {{ clefAutofillLabel }}
+        </button>
+      }
       @if (showViewOption()) {
         <button type="button" bitMenuItem (click)="onView()">
           {{ "view" | i18n }}
